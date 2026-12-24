@@ -12,6 +12,7 @@ class DomainShiftRegularizer(nn.Module):
         projection_dim=32,
         n_projections=50,
         device="cuda",
+        max_samples=1024,
     ):
         super().__init__()
         self.method = method
@@ -20,6 +21,7 @@ class DomainShiftRegularizer(nn.Module):
         self.projection_dim = projection_dim
         self.n_projections = n_projections
         self.device = device
+        self.max_samples = max_samples
 
         if method == "learned_projection":
             self.plm_projector = nn.Linear(plm_channel, projection_dim)
@@ -56,6 +58,12 @@ class DomainShiftRegularizer(nn.Module):
             batch_y = batch_y.squeeze(-1)
         return batch_y
 
+    def _subsample_pair(self, x, y):
+        if self.max_samples is not None and x.shape[0] > self.max_samples:
+            idx = torch.randperm(x.shape[0], device=x.device)[: self.max_samples]
+            return x[idx], y[idx]
+        return x, y
+
     def compute_sliced_mmd(self, plm_features, batch_y):
         batch_y = self._prepare_batch_y(batch_y)
         _, steps, _ = batch_y.shape
@@ -63,8 +71,10 @@ class DomainShiftRegularizer(nn.Module):
 
         for step in range(steps):
             y_step = batch_y[:, step, :]
-            plm_flat = plm_features.reshape(-1, self.plm_channel)
-            y_flat = y_step.reshape(-1, 1)
+            plm_flat, y_flat = self._subsample_pair(
+                plm_features.reshape(-1, self.plm_channel),
+                y_step.reshape(-1, 1),
+            )
 
             projections = torch.randn(
                 self.n_projections, self.plm_channel, device=plm_flat.device
@@ -95,8 +105,12 @@ class DomainShiftRegularizer(nn.Module):
 
         for step in range(steps):
             y_step = batch_y[:, step, :]
-            plm_proj = self.plm_projector(plm_features.reshape(-1, self.plm_channel))
-            y_proj = self.y_projector(y_step.reshape(-1, 1))
+            plm_flat, y_flat = self._subsample_pair(
+                plm_features.reshape(-1, self.plm_channel),
+                y_step.reshape(-1, 1),
+            )
+            plm_proj = self.plm_projector(plm_flat)
+            y_proj = self.y_projector(y_flat)
             total_mmd += self._mmd_rbf(plm_proj, y_proj)
 
         return total_mmd / steps
@@ -108,10 +122,12 @@ class DomainShiftRegularizer(nn.Module):
 
         for step in range(steps):
             y_step = batch_y[:, step, :]
-            K_plm = self._compute_kernel_matrix(
-                plm_features.reshape(-1, self.plm_channel)
+            plm_flat, y_flat = self._subsample_pair(
+                plm_features.reshape(-1, self.plm_channel),
+                y_step.reshape(-1, 1),
             )
-            K_y = self._compute_kernel_matrix(y_step.reshape(-1, 1))
+            K_plm = self._compute_kernel_matrix(plm_flat)
+            K_y = self._compute_kernel_matrix(y_flat)
 
             n = K_plm.shape[0]
             H = (
@@ -230,12 +246,15 @@ class DomainShiftRegularizer(nn.Module):
 
 
 class MultiScaleMMD(nn.Module):
-    def __init__(self, phi=0.01, scales=(1, 8, 32, 128)):
+    def __init__(self, phi=0.01, scales=(1, 8, 32, 128), max_samples=1024):
         super().__init__()
         self.phi = phi
-        self.scales = scales
+        self.scales = tuple(scales)
+        self.max_samples = max_samples
 
     def forward(self, plm_features, batch_y, base_loss):
+        plm_features = plm_features.float()
+        batch_y = batch_y.float()
         if batch_y.dim() == 2:
             batch_y = batch_y.unsqueeze(1)
         elif batch_y.dim() == 4:
@@ -260,16 +279,24 @@ class MultiScaleMMD(nn.Module):
                     plm_reduced = plm_features @ proj
                     y_expanded = y_step.unsqueeze(-1).expand(-1, -1, scale)
 
-                step_mmd += self._compute_mmd(
-                    plm_reduced.reshape(-1, scale),
-                    y_expanded.reshape(-1, scale),
-                )
+                x_flat = plm_reduced.reshape(-1, scale)
+                y_flat = y_expanded.reshape(-1, scale)
+                if self.max_samples is not None and x_flat.shape[0] > self.max_samples:
+                    idx = torch.randperm(x_flat.shape[0], device=x_flat.device)[
+                        : self.max_samples
+                    ]
+                    x_flat = x_flat[idx]
+                    y_flat = y_flat[idx]
+                step_mmd += self._compute_mmd(x_flat, y_flat)
 
             total_mmd_across_steps += step_mmd / len(self.scales)
 
         avg_mmd = total_mmd_across_steps / steps
         total_loss = base_loss + self.phi * avg_mmd
-        return total_loss, avg_mmd.item()
+        avg_scalar = (
+            avg_mmd.item() if isinstance(avg_mmd, torch.Tensor) else float(avg_mmd)
+        )
+        return total_loss, avg_scalar
 
     def _compute_mmd(self, x, y):
         gamma = 1.0 / (2 * x.shape[-1])

@@ -12,6 +12,7 @@ from layers.gdaconv import (
 from layers.plm_adapter import PLMAdapter
 from layers.semantic_decomposition import SeasonalModule, TrendModule
 from layers.spatiotemporal_embedding import SpatioTemporalEmbedding
+from utils.amp_compat import safe_torch_load
 
 
 class PLM_CUP(nn.Module):
@@ -213,7 +214,7 @@ class PLM_CUP(nn.Module):
         if not os.path.exists(component_A_path):
             raise ValueError(f"Component A not found at {component_A_path}")
 
-        component_A = torch.load(component_A_path, map_location=self.device)
+        component_A = safe_torch_load(component_A_path, map_location=self.device)
         strict_a = not self.prune_unused_branches
         self.trend_module.load_state_dict(component_A["trend_module"], strict=strict_a)
         self.seasonal_module.load_state_dict(
@@ -232,7 +233,7 @@ class PLM_CUP(nn.Module):
         if not os.path.exists(component_B_path):
             raise ValueError(f"Component B not found at {component_B_path}")
 
-        component_B = torch.load(component_B_path, map_location=self.device)
+        component_B = safe_torch_load(component_B_path, map_location=self.device)
         try:
             self.plm.load_state_dict(component_B["plm"])
         except RuntimeError as e:

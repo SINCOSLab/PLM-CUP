@@ -8,6 +8,36 @@ import torch
 import torch.optim as optim
 
 
+def safe_torch_load(path, map_location=None):
+    """Load checkpoint tensors safely without PyTorch 2.x weights_only warnings."""
+    kwargs = {}
+    if map_location is not None:
+        kwargs["map_location"] = map_location
+    sig = inspect.signature(torch.load)
+    if "weights_only" in sig.parameters:
+        kwargs["weights_only"] = True
+    return torch.load(path, **kwargs)
+
+
+def pretrained_dtype_kwargs(dtype):
+    """Return version-safe Hugging Face from_pretrained dtype kwargs without deprecation warnings."""
+    if dtype is None:
+        return {}
+    try:
+        import transformers
+
+        parts = []
+        for token in str(transformers.__version__).split(".")[:2]:
+            digits = "".join(ch for ch in token if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        version_tuple = tuple(parts)
+        if version_tuple >= (4, 56):
+            return {"dtype": dtype}
+    except Exception:
+        pass
+    return {"torch_dtype": dtype}
+
+
 def resolve_device_type(device) -> str:
     if isinstance(device, torch.device):
         return device.type

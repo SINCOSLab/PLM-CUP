@@ -6,8 +6,8 @@ from torch.utils.data import DataLoader as TorchDataLoader, Dataset
 
 class TimeSeriesDataset(Dataset):
     def __init__(self, xs, ys):
-        self.xs = torch.FloatTensor(xs)
-        self.ys = torch.FloatTensor(ys)
+        self.xs = torch.as_tensor(xs, dtype=torch.float32)
+        self.ys = torch.as_tensor(ys, dtype=torch.float32)
 
     def __len__(self):
         return len(self.xs)
@@ -57,9 +57,11 @@ def load_dataset(
     g = torch.Generator()
     g.manual_seed(int(seed))
     for category in ["train", "val", "test"]:
-        cat_data = np.load(os.path.join(dataset_dir, category + ".npz"), mmap_mode="r")
-        data["x_" + category] = cat_data["x"].astype(np.float32)
-        data["y_" + category] = cat_data["y"].astype(np.float32)
+        with np.load(
+            os.path.join(dataset_dir, category + ".npz"), mmap_mode="r"
+        ) as cat_data:
+            data["x_" + category] = cat_data["x"].astype(np.float32)
+            data["y_" + category] = cat_data["y"].astype(np.float32)
 
     if train_ratio < 100:
         assert train_ratio % 10 == 0, "train_ratio must be a multiple of 10"
@@ -84,8 +86,12 @@ def load_dataset(
     )
     for category in ["train", "val", "test"]:
         data["x_" + category][..., 0] = scaler.transform(data["x_" + category][..., 0])
-        data["x_" + category] = torch.FloatTensor(data["x_" + category])
-        data["y_" + category] = torch.FloatTensor(data["y_" + category])
+        data["x_" + category] = torch.as_tensor(
+            data["x_" + category], dtype=torch.float32
+        )
+        data["y_" + category] = torch.as_tensor(
+            data["y_" + category], dtype=torch.float32
+        )
 
     train_dataset = TimeSeriesDataset(data["x_train"], data["y_train"])
     val_dataset = TimeSeriesDataset(data["x_val"], data["y_val"])

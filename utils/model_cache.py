@@ -5,7 +5,9 @@ In-memory base-model cache for PLM-CUP with deepcopy isolation.
 import copy
 import os
 import torch
-from transformers import GPT2Model, AutoModel
+from transformers import AutoModel, GPT2Model
+
+from utils.amp_compat import pretrained_dtype_kwargs
 
 
 class ModelCache:
@@ -55,18 +57,17 @@ class ModelCache:
             common_args["local_files_only"] = True
 
         if model_type == "gpt2":
-            if torch_dtype is not None:
-                common_args["torch_dtype"] = torch_dtype
+            common_args.update(pretrained_dtype_kwargs(torch_dtype))
             model = GPT2Model.from_pretrained(model_path, **common_args)
         elif model_type == "qwen3-0.6b":
             effective_dtype = torch.float16 if torch_dtype is None else torch_dtype
             common_args.update(
                 {
                     "trust_remote_code": True,
-                    "torch_dtype": effective_dtype,
                     "attn_implementation": "eager",
                 }
             )
+            common_args.update(pretrained_dtype_kwargs(effective_dtype))
             model = AutoModel.from_pretrained(model_path, **common_args)
         else:
             raise ValueError(f"Unsupported model type: {model_type}")

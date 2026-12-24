@@ -5,6 +5,7 @@ import torch.nn as nn
 from transformers import AutoModel, GPT2Model
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from utils.amp_compat import pretrained_dtype_kwargs
 try:
     from utils.model_cache import get_cached_model
 except ImportError:
@@ -158,8 +159,7 @@ class PLMAdapter(nn.Module):
             common_args["local_files_only"] = True
 
         if self.pretrain_model == "gpt2":
-            if requested_dtype is not None:
-                common_args["torch_dtype"] = requested_dtype
+            common_args.update(pretrained_dtype_kwargs(requested_dtype))
             self.model = GPT2Model.from_pretrained(model_path, **common_args)
         elif self.pretrain_model == "qwen3-0.6b":
             effective_dtype = (
@@ -168,10 +168,10 @@ class PLMAdapter(nn.Module):
             common_args.update(
                 {
                     "trust_remote_code": True,
-                    "torch_dtype": effective_dtype,
                     "attn_implementation": "eager",
                 }
             )
+            common_args.update(pretrained_dtype_kwargs(effective_dtype))
             self.model = AutoModel.from_pretrained(model_path, **common_args)
         else:
             raise ValueError(f"Unsupported model type: {self.pretrain_model}")

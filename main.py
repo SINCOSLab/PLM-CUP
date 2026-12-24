@@ -7,7 +7,7 @@ import pandas as pd
 import torch
 from tqdm import tqdm
 
-from utils.amp_compat import make_autocast, resolve_runtime_amp
+from utils.amp_compat import make_autocast, resolve_runtime_amp, safe_torch_load
 from utils.config import get_args
 from utils.data_loader import load_dataset
 from utils.metrics import metric
@@ -196,7 +196,7 @@ def main(retry_count=0):
     if args.load_model is not None and os.path.exists(args.load_model):
         try:
             engine.model.load_state_dict(
-                torch.load(args.load_model, map_location=device)
+                safe_torch_load(args.load_model, map_location=device)
             )
         except Exception as e:
             print(f"Warning: Failed to load checkpoint {args.load_model}: {e}")
