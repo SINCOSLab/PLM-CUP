@@ -1,8 +1,7 @@
+import os
 import numpy as np
 import torch
-import os
-from torch.utils.data import Dataset, DataLoader as TorchDataLoader
-from torch.utils.data.dataloader import default_collate
+from torch.utils.data import DataLoader as TorchDataLoader, Dataset
 
 
 class TimeSeriesDataset(Dataset):
@@ -62,7 +61,6 @@ def load_dataset(
         data["x_" + category] = cat_data["x"].astype(np.float32)
         data["y_" + category] = cat_data["y"].astype(np.float32)
 
-    # Apply train_ratio to training data
     if train_ratio < 100:
         assert train_ratio % 10 == 0, "train_ratio must be a multiple of 10"
         assert 10 <= train_ratio <= 100, "train_ratio must be between 10 and 100"
@@ -71,8 +69,7 @@ def load_dataset(
         num_samples = int(total_samples * train_ratio / 100)
 
         rng = np.random.default_rng(int(seed))
-        indices = rng.permutation(total_samples)[:num_samples]
-        indices = np.sort(indices)  # Sort to maintain temporal order
+        indices = np.sort(rng.permutation(total_samples)[:num_samples])
 
         data["x_train"] = data["x_train"][indices]
         data["y_train"] = data["y_train"][indices]

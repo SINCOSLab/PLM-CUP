@@ -1,13 +1,8 @@
+import os
+import sys
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from transformers import GPT2Model, AutoModel
-import math
-import os
-import time
-from pathlib import Path
-import json
-import sys
+from transformers import AutoModel, GPT2Model
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 try:
@@ -48,8 +43,7 @@ class LoRALinear(nn.Module):
             x = x.to(self.linear.weight.dtype)
 
         result = self.linear(x)
-        lora_output = self.lora_A(x)
-        lora_output = self.lora_B(lora_output)
+        lora_output = self.lora_B(self.lora_A(x))
 
         output = result + lora_output * self.scaling
         if self.check_nan and (torch.isnan(output).any() or torch.isinf(output).any()):
@@ -58,25 +52,19 @@ class LoRALinear(nn.Module):
 
 
 class LoRAConv1D(nn.Module):
-    """Wrapper for GPT2 Conv1D with LoRA adaptation"""
-
     def __init__(self, original_conv1d, r=8, lora_alpha=32):
         super().__init__()
         self.original_conv1d = original_conv1d
-        # Conv1D: weight shape is [nx, nf] where nx=input_dim, nf=output_dim
-        # For c_attn: nx=768 (hidden_size), nf=2304 (3*hidden_size for Q,K,V)
-        self.nx = original_conv1d.weight.shape[0]  # input dimension
-        self.nf = original_conv1d.weight.shape[1]  # output dimension
+        self.nx = original_conv1d.weight.shape[0]
+        self.nf = original_conv1d.weight.shape[1]
 
         self.r = r
         self.lora_alpha = lora_alpha
         self.scaling = lora_alpha / r
 
-        # Freeze original weights
         self.original_conv1d.weight.requires_grad = False
         self.original_conv1d.bias.requires_grad = False
 
-        # LoRA layers: input_dim -> r -> output_dim
         target_device = original_conv1d.weight.device
         target_dtype = original_conv1d.weight.dtype
         self.lora_A = nn.Linear(self.nx, r, bias=False).to(
@@ -86,18 +74,12 @@ class LoRAConv1D(nn.Module):
             device=target_device, dtype=target_dtype
         )
 
-        # Initialize LoRA weights with smaller std for FP16 stability
         nn.init.normal_(self.lora_A.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.lora_B.weight)
 
     def forward(self, x):
-        # Original Conv1D forward
         base_output = self.original_conv1d(x)
-
-        # LoRA computation
-        lora_output = self.lora_A(x)
-        lora_output = self.lora_B(lora_output)
-
+        lora_output = self.lora_B(self.lora_A(x))
         return base_output + lora_output * self.scaling
 
 
@@ -195,92 +177,60 @@ class PLMAdapter(nn.Module):
             raise ValueError(f"Unsupported model type: {self.pretrain_model}")
 
     def _limit_layers(self):
-        # If gpt_layers == -1, use all layers
         if self.gpt_layers == -1:
             if hasattr(self.model, "h"):
-                actual_layers = len(self.model.h)
-                self.gpt_layers = actual_layers  # Update to actual layer count
+                self.gpt_layers = len(self.model.h)
             elif hasattr(self.model, "layers"):
-                actual_layers = len(self.model.layers)
-                self.gpt_layers = actual_layers  # Update to actual layer count
+                self.gpt_layers = len(self.model.layers)
         else:
-            # Limit layer count
             if hasattr(self.model, "h"):
                 self.model.h = self.model.h[: self.gpt_layers]
             elif hasattr(self.model, "layers"):
                 self.model.layers = self.model.layers[: self.gpt_layers]
 
     def _apply_lora(self):
-
         if self.pretrain_model == "gpt2":
             for layer in self.model.h:
                 attn = layer.attn
                 old_c_attn = attn.c_attn
-
-                # Skip if already a LoRAConv1D
                 if isinstance(old_c_attn, LoRAConv1D):
                     continue
-
-                # Wrap original Conv1D with LoRA
-                lora_c_attn = LoRAConv1D(
-                    old_c_attn,
-                    r=self.lora_r,
-                    lora_alpha=self.lora_alpha,
+                attn.c_attn = LoRAConv1D(
+                    old_c_attn, r=self.lora_r, lora_alpha=self.lora_alpha
                 )
-                attn.c_attn = lora_c_attn
-
         elif self.pretrain_model == "qwen3-0.6b":
             layers = (
                 self.model.layers if hasattr(self.model, "layers") else self.model.h
             )
-
             for layer in layers:
                 attn = layer.self_attn if hasattr(layer, "self_attn") else layer.attn
-
                 for proj_name in ["q_proj", "k_proj", "v_proj"]:
-                    if hasattr(attn, proj_name):
-                        old_proj = getattr(attn, proj_name)
+                    if not hasattr(attn, proj_name):
+                        continue
+                    old_proj = getattr(attn, proj_name)
+                    if isinstance(old_proj, LoRALinear):
+                        continue
+                    has_bias = old_proj.bias is not None
+                    lora_proj = LoRALinear(
+                        old_proj.in_features,
+                        old_proj.out_features,
+                        r=self.lora_r,
+                        lora_alpha=self.lora_alpha,
+                        bias=has_bias,
+                        check_nan=(self.amp_mode == "legacy"),
+                    )
+                    target_device = old_proj.weight.device
+                    target_dtype = old_proj.weight.dtype
+                    lora_proj = lora_proj.to(device=target_device, dtype=target_dtype)
+                    lora_proj.linear.weight.data.copy_(old_proj.weight.data)
+                    if has_bias:
+                        lora_proj.linear.bias.data.copy_(old_proj.bias.data)
+                    setattr(attn, proj_name, lora_proj)
 
-                        # Skip if already a LoRALinear
-                        if isinstance(old_proj, LoRALinear):
-                            continue
-
-                        has_bias = old_proj.bias is not None
-                        lora_proj = LoRALinear(
-                            old_proj.in_features,
-                            old_proj.out_features,
-                            r=self.lora_r,
-                            lora_alpha=self.lora_alpha,
-                            bias=has_bias,
-                            check_nan=(self.amp_mode == "legacy"),
-                        )
-                        target_device = old_proj.weight.device
-                        target_dtype = old_proj.weight.dtype
-                        lora_proj = lora_proj.to(
-                            device=target_device, dtype=target_dtype
-                        )
-                        lora_proj.linear.weight.data.copy_(old_proj.weight.data)
-                        if has_bias:
-                            lora_proj.linear.bias.data.copy_(old_proj.bias.data)
-
-                        setattr(attn, proj_name, lora_proj)
-
-        # First, freeze all parameters
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        # Then selectively enable training for specific parameters
         for name, param in self.model.named_parameters():
-            if "lora" in name:
-                # All LoRA parameters are trainable
-                param.requires_grad = True
-            else:
-                param.requires_grad = False
-
-        # LoRA configuration complete: all LoRA parameters trainable, original parameters frozen
+            param.requires_grad = "lora" in name
 
     def _apply_traditional_finetuning(self):
-
         if self.pretrain_model == "gpt2":
             if hasattr(self.model, "wpe"):
                 self.model.wpe.weight.requires_grad = True
@@ -288,48 +238,32 @@ class PLMAdapter(nn.Module):
             for layer_index, layer in enumerate(self.model.h):
                 for name, param in layer.named_parameters():
                     if layer_index < self.gpt_layers - self.U:
-                        # First L-U layers: only LayerNorm trainable
-                        if "ln" in name:
-                            param.requires_grad = True
-                        else:
-                            param.requires_grad = False
+                        param.requires_grad = "ln" in name
                     else:
-                        # Last U layers: LayerNorm and attention trainable, MLP frozen
-                        if "mlp" in name:
-                            param.requires_grad = False
-                        elif "ln" in name or "attn" in name:
-                            param.requires_grad = True
-                        else:
-                            param.requires_grad = False
+                        param.requires_grad = ("mlp" not in name) and (
+                            "ln" in name or "attn" in name
+                        )
         else:
             layers = (
                 self.model.layers if hasattr(self.model, "layers") else self.model.h
             )
-
             for layer_index, layer in enumerate(layers):
                 for name, param in layer.named_parameters():
+                    lname = name.lower()
                     if layer_index < self.gpt_layers - self.U:
-                        # First L-U layers: only LayerNorm-related parameters trainable
-                        if "norm" in name.lower() or "layernorm" in name.lower():
-                            param.requires_grad = True
-                        else:
-                            param.requires_grad = False
+                        param.requires_grad = "norm" in lname or "layernorm" in lname
                     else:
-                        # Last U layers: LayerNorm and attention trainable, MLP frozen
-                        if "mlp" in name.lower() or "feed_forward" in name.lower():
+                        if "mlp" in lname or "feed_forward" in lname:
                             param.requires_grad = False
-                        elif (
-                            "norm" in name.lower()
-                            or "layernorm" in name.lower()
-                            or "attn" in name.lower()
-                            or "attention" in name.lower()
-                        ):
-                            param.requires_grad = True
                         else:
-                            param.requires_grad = False
+                            param.requires_grad = (
+                                "norm" in lname
+                                or "layernorm" in lname
+                                or "attn" in lname
+                                or "attention" in lname
+                            )
 
     def forward(self, x):
-        # Ensure input matches model dtype
         model_dtype = next(self.model.parameters()).dtype
         if x.dtype != model_dtype:
             x = x.to(model_dtype)
@@ -345,5 +279,4 @@ class PLMAdapter(nn.Module):
             output_attentions=False,
             output_hidden_states=False,
         )
-
         return outputs.last_hidden_state

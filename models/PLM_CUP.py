@@ -1,32 +1,20 @@
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from layers.spatiotemporal_embedding import SpatioTemporalEmbedding
-from layers.plm_adapter import PLMAdapter
-from layers.semantic_decomposition import TrendModule, SeasonalModule
+
 from layers.gdaconv import (
+    FeatureProjectionLayer,
     GDAConv,
     GDAConvExtended,
-    FeatureProjectionLayer,
     NodeTransformLayer,
 )
-import os
+from layers.plm_adapter import PLMAdapter
+from layers.semantic_decomposition import SeasonalModule, TrendModule
+from layers.spatiotemporal_embedding import SpatioTemporalEmbedding
 
 
 class PLM_CUP(nn.Module):
-    """
-    PLM-CUP: Pre-trained Language Model for Cross-city Urban flow Prediction
-
-    This model leverages pre-trained language models (PLMs) as an additional source domain
-    for cross-city urban flow prediction. The architecture consists of:
-    1. Semantic Bridge Encoder: Transforms spatiotemporal flow patterns into language-aligned representations
-    2. Fine-tuned PLM: Pre-trained language model for knowledge transfer
-    3. Task Adapter: Spatiotemporal self-attention for multi-step prediction
-
-    Reference: "Exploiting Pre-trained Language Model for Cross-city Urban Flow Prediction
-               Guided by Information-theoretic Analysis"
-    """
-
     def __init__(
         self,
         device,
@@ -79,14 +67,10 @@ class PLM_CUP(nn.Module):
         if self.is_transfer and self.source_nodes is None:
             raise ValueError("source_nodes must be provided when is_transfer is True")
 
-        if (
-            num_nodes == 358 or num_nodes == 307 or num_nodes == 883 or num_nodes == 170
-        ):  # pems datasets
+        if num_nodes in (358, 307, 883, 170):
             time = 288
-        elif num_nodes == 250 or num_nodes == 266:  # bike and taxi
+        elif num_nodes in (250, 266):
             time = 48
-        elif num_nodes == 225:
-            time = 24  # hk, nj and sh
         else:
             time = 24
 
@@ -185,7 +169,7 @@ class PLM_CUP(nn.Module):
 
         if self.is_transfer:
             self.forward_mapper = NodeTransformLayer(
-                source_nodes=num_nodes,  # Target domain -> Source domain
+                source_nodes=num_nodes,
                 target_nodes=source_nodes,
                 channel_size=gpt_channel,
                 dropout=dropout,
@@ -193,7 +177,7 @@ class PLM_CUP(nn.Module):
             )
 
             self.backward_mapper = NodeTransformLayer(
-                source_nodes=source_nodes,  # Source domain -> Target domain
+                source_nodes=source_nodes,
                 target_nodes=num_nodes,
                 channel_size=gpt_channel,
                 dropout=dropout,
@@ -206,112 +190,65 @@ class PLM_CUP(nn.Module):
         self._check_and_set_dtype()
 
     def _check_and_set_dtype(self):
-        """Check PLM model dtype and convert entire model if needed (amp_mode='legacy' only)."""
         if self.amp_mode != "legacy":
             return
         plm_dtype = next(self.plm.parameters()).dtype
-
         if plm_dtype == torch.float16:
             other_dtype = next(
                 (p.dtype for name, p in self.named_parameters() if "plm" not in name),
                 torch.float32,
             )
-
             if other_dtype != torch.float16:
                 for name, module in self.named_modules():
                     if "plm" not in name and hasattr(module, "half"):
                         module.half()
 
     def param_num(self):
-        return sum([param.nelement() for param in self.parameters()])
+        return sum(param.nelement() for param in self.parameters())
 
     def load_pretrained_components(self, pretrained_model_path):
-        """Optimized pretrained component loading - directly load all parameters of Component A"""
         component_A_path = f"{pretrained_model_path}_A.pth"
         component_B_path = f"{pretrained_model_path}_B.pth"
 
-        # Load Component A - directly load all parameters (since parameters are node-independent)
-        if os.path.exists(component_A_path):
-            component_A = torch.load(component_A_path, map_location=self.device)
-
-            try:
-                strict_a = not self.prune_unused_branches
-                self.trend_module.load_state_dict(
-                    component_A["trend_module"], strict=strict_a
-                )
-                self.seasonal_module.load_state_dict(
-                    component_A["seasonal_module"], strict=strict_a
-                )
-                self.trend_preproc.load_state_dict(
-                    component_A["trend_preproc"], strict=strict_a
-                )
-                self.seasonal_preproc.load_state_dict(
-                    component_A["seasonal_preproc"], strict=strict_a
-                )
-                self.feature_transform.load_state_dict(
-                    component_A["feature_transform"], strict=strict_a
-                )
-
-                # Component A loaded successfully
-            except Exception as e:
-                # Error loading Component A, using random initialization
-                raise e
-        else:
-            # Component A not found
+        if not os.path.exists(component_A_path):
             raise ValueError(f"Component A not found at {component_A_path}")
 
-        # Load Component B (PLM) - support flexible loading with different layer numbers
-        if os.path.exists(component_B_path):
-            component_B = torch.load(component_B_path, map_location=self.device)
+        component_A = torch.load(component_A_path, map_location=self.device)
+        strict_a = not self.prune_unused_branches
+        self.trend_module.load_state_dict(component_A["trend_module"], strict=strict_a)
+        self.seasonal_module.load_state_dict(
+            component_A["seasonal_module"], strict=strict_a
+        )
+        self.trend_preproc.load_state_dict(
+            component_A["trend_preproc"], strict=strict_a
+        )
+        self.seasonal_preproc.load_state_dict(
+            component_A["seasonal_preproc"], strict=strict_a
+        )
+        self.feature_transform.load_state_dict(
+            component_A["feature_transform"], strict=strict_a
+        )
 
-            try:
-                # Try direct loading (when layer numbers match)
-                self.plm.load_state_dict(component_B["plm"])
-                # Component B loaded
-            except RuntimeError as e:
-                if "Unexpected key(s)" in str(e) or "Missing key(s)" in str(e):
-                    # PLM layer mismatch, attempting partial load
-
-                    # Get state dict of current model and pretrained model
-                    current_state = self.plm.state_dict()
-                    pretrained_state = component_B["plm"]
-
-                    # Load only matching parameters
-                    matched_params = {}
-                    for key, value in pretrained_state.items():
-                        if (
-                            key in current_state
-                            and current_state[key].shape == value.shape
-                        ):
-                            matched_params[key] = value
-
-                    # Load matching parameters
-                    self.plm.load_state_dict(matched_params, strict=False)
-
-                    # Statistics
-                    total_params = len(pretrained_state)
-                    loaded_params = len(matched_params)
-                    # Partial PLM load successful
-                else:
-                    # Error loading Component B, using random initialization
-                    raise e
-        else:
-            # Component B not found
+        if not os.path.exists(component_B_path):
             raise ValueError(f"Component B not found at {component_B_path}")
 
+        component_B = torch.load(component_B_path, map_location=self.device)
+        try:
+            self.plm.load_state_dict(component_B["plm"])
+        except RuntimeError as e:
+            if "Unexpected key(s)" in str(e) or "Missing key(s)" in str(e):
+                current_state = self.plm.state_dict()
+                pretrained_state = component_B["plm"]
+                matched_params = {
+                    key: value
+                    for key, value in pretrained_state.items()
+                    if key in current_state and current_state[key].shape == value.shape
+                }
+                self.plm.load_state_dict(matched_params, strict=False)
+            else:
+                raise
+
     def forward(self, history_data):
-        """
-        Forward pass of PLM-CUP model.
-
-        Args:
-            history_data: Historical urban flow data
-                         Shape: (batch_size, input_dim, num_nodes, input_len)
-
-        Returns:
-            Predicted urban flow for future time steps
-            Shape: (batch_size, output_len, num_nodes, 1)
-        """
-        # Ensure input data dtype matches model parameters
         model_dtype = next(self.parameters()).dtype
         if history_data.dtype != model_dtype:
             history_data = history_data.to(model_dtype)
@@ -319,58 +256,45 @@ class PLM_CUP(nn.Module):
         input_data = history_data
         batch_size, _, num_nodes, _ = input_data.shape
 
-        # Prepare embeddings and features
-        history_data = history_data.permute(0, 3, 2, 1)
-        tem_emb = self.Temb(history_data)
+        tem_emb = self.Temb(history_data.permute(0, 3, 2, 1))
 
-        node_emb = []
-        node_emb.append(
+        node_emb = [
             self.node_emb.unsqueeze(0)
             .expand(batch_size, -1, -1)
             .transpose(1, 2)
             .unsqueeze(-1)
-        )
+        ]
 
-        # Transform input data
         input_data = input_data.transpose(1, 2).contiguous()
         input_data = (
             input_data.view(batch_size, num_nodes, -1).transpose(1, 2).unsqueeze(-1)
         )
         input_data = self.start_conv(input_data)
 
-        # Fuse features
-        data_st = torch.cat([input_data] + [tem_emb] + node_emb, dim=1)
+        data_st = torch.cat([input_data, tem_emb] + node_emb, dim=1)
         data_st = self.fusion_transform(data_st)
 
-        # Semantic decomposition
         if self.is_transfer:
-            # Transfer learning mode
             data_in_source_space = self.forward_mapper(data_st)
-            trend_output = self.trend_module(data_in_source_space)
-            seasonal_output = self.seasonal_module(data_in_source_space)
-            trend_output = self.trend_preproc(trend_output)
-            seasonal_output = self.seasonal_preproc(seasonal_output)
-            combined_source = torch.cat([trend_output, seasonal_output], dim=1)
-            combined_source = self.feature_transform(combined_source)
+            trend_output = self.trend_preproc(self.trend_module(data_in_source_space))
+            seasonal_output = self.seasonal_preproc(
+                self.seasonal_module(data_in_source_space)
+            )
+            combined_source = self.feature_transform(
+                torch.cat([trend_output, seasonal_output], dim=1)
+            )
             combined_output = self.backward_mapper(combined_source)
         else:
-            # Standard mode
-            trend_output = self.trend_module(data_st)
-            seasonal_output = self.seasonal_module(data_st)
-            trend_output = self.trend_preproc(trend_output)
-            seasonal_output = self.seasonal_preproc(seasonal_output)
-            combined_output = torch.cat([trend_output, seasonal_output], dim=1)
-            combined_output = self.feature_transform(combined_output)
+            trend_output = self.trend_preproc(self.trend_module(data_st))
+            seasonal_output = self.seasonal_preproc(self.seasonal_module(data_st))
+            combined_output = self.feature_transform(
+                torch.cat([trend_output, seasonal_output], dim=1)
+            )
 
-        # PLM processing
         features = combined_output.squeeze(-1).permute(0, 2, 1)
-        features = self.to_plm(features)
-        features = self.plm(features)
-        features = self.from_plm(features)
-        features = features.permute(0, 2, 1).unsqueeze(-1)
-        features = features + data_st
+        features = self.from_plm(self.plm(self.to_plm(features)))
+        features = features.permute(0, 2, 1).unsqueeze(-1) + data_st
 
-        # Multi-step temporal attention
         features_residual = features
         query = self.temporal_attention["query_proj"](features)
         key = self.temporal_attention["key_proj"](features)
@@ -434,7 +358,6 @@ class PLM_CUP(nn.Module):
                 .expand(-1, self.output_len, -1, -1, -1)
                 .permute(0, 1, 3, 4, 2)
             )
-
             value = (
                 value.unsqueeze(1)
                 .expand(-1, self.output_len, -1, -1, -1)
@@ -455,12 +378,9 @@ class PLM_CUP(nn.Module):
             features = self.temporal_attention["output_proj"](features)
             features = features.mean(dim=-1, keepdim=True)
 
-        output = self.regression_layer(features)
-
-        return output
+        return self.regression_layer(features)
 
     def save_component_A(self, path):
-        """Save Component A (semantic decomposition modules) for transfer learning."""
         component_A = {
             "trend_module": self.trend_module.state_dict(),
             "seasonal_module": self.seasonal_module.state_dict(),
@@ -471,8 +391,4 @@ class PLM_CUP(nn.Module):
         torch.save(component_A, path)
 
     def save_component_B(self, path):
-        """Save Component B (PLM adapter) for transfer learning."""
-        component_B = {
-            "plm": self.plm.state_dict(),
-        }
-        torch.save(component_B, path)
+        torch.save({"plm": self.plm.state_dict()}, path)

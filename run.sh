@@ -1,8 +1,6 @@
 #!/bin/sh
 set -e
 
-# POSIX-compatible run script for PLM-CUP (works with both `sh run.sh` and `bash run.sh`)
-
 MODEL=""
 DATA_PATH=""
 PRETRAIN_PATH=""
@@ -79,43 +77,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Check required parameters
 if [ -z "$MODEL" ] || [ -z "$DATA_PATH" ] || [ -z "$PRETRAIN_PATH" ]; then
     echo "Usage: sh run.sh --model MODEL_NAME --data /full/path/to/data --pretrain_path /full/path/to/pretrained/model"
-    echo ""
-    echo "Required parameters:"
-    echo "  --model                 Model name (e.g., PLM_CUP)"
-    echo "  --data                  Full path to dataset directory"
-    echo "  --pretrain_path         Full path or Hugging Face model ID (GPT-2 or Qwen3)"
-    echo ""
-    echo "Optional parameters:"
-    echo "  --pretrain_model        gpt2 or qwen3-0.6b (default: gpt2)"
-    echo "  --save                  Full path to save logs and checkpoints"
-    echo "  --is_transfer           Enable transfer learning: True|False (default: False)"
-    echo "  --source_nodes          Source-domain node count for transfer (default: --num_nodes when transfer enabled)"
-    echo "  --pretrained_model_path Component prefix for transfer (without _A.pth/_B.pth)"
-    echo "  --load_model            Full checkpoint .pth path to resume full model state"
-    echo "  --batch_size            Batch size (default: 64)"
-    echo "  --epochs                Number of epochs (default: 500)"
-    echo "  --learning_rate         Learning rate (default: 0.0005)"
-    echo "  --device                Device (default: cuda:0)"
-    echo "  --gpt_layers            Number of PLM layers (default: 6)"
-    echo "  --use_lora              Use LoRA (default: True)"
-    echo "  --lora_r                LoRA rank (default: 16)"
-    echo "  --lora_alpha            LoRA alpha (default: 64)"
-    echo "  --train_ratio           Percentage of training data (default: 100)"
-    echo "  --seed                  Random seed (default: 42)"
-    echo "  --fix_mode              engineering|full (default: engineering)"
     exit 1
 fi
 
-# Transfer-learning convenience defaults when --is_transfer True is passed
 case "$IS_TRANSFER" in
     True|true|TRUE)
         if [ -z "$SOURCE_NODES" ]; then
             SOURCE_NODES="$NUM_NODES"
         fi
-        # Backwards-compatible fallback if user passed component prefix via --load_model
         if [ -z "$PRETRAINED_MODEL_PATH" ] && [ -n "$LOAD_MODEL" ] && [ -f "${LOAD_MODEL}_A.pth" ]; then
             PRETRAINED_MODEL_PATH="$LOAD_MODEL"
             LOAD_MODEL=""
@@ -123,7 +94,6 @@ case "$IS_TRANSFER" in
         ;;
 esac
 
-# Build argument vector safely (POSIX sh, no eval)
 set -- python main.py \
     --model "$MODEL" \
     --data "$DATA_PATH" \
@@ -179,15 +149,5 @@ fi
 if [ -n "$PRETRAINED_MODEL_PATH" ]; then
     set -- "$@" --pretrained_model_path "$PRETRAINED_MODEL_PATH"
 fi
-
-echo "Running PLM-CUP with configuration:"
-echo "  Model: $MODEL"
-echo "  Data: $DATA_PATH"
-echo "  Pre-trained: $PRETRAIN_PATH ($PRETRAIN_MODEL)"
-echo "  Device: $DEVICE"
-echo "  Epochs: $EPOCHS"
-echo "  Batch size: $BATCH_SIZE"
-echo "  Fix mode: $FIX_MODE"
-echo ""
 
 exec "$@"

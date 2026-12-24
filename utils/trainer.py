@@ -1,8 +1,4 @@
-import json
-from datetime import datetime
 import torch
-from utils.metrics import MAE_torch, MAPE_torch, RMSE_torch, WMAPE_torch
-from utils.ranger import Ranger
 from utils.amp_compat import (
     make_autocast,
     make_grad_scaler,
@@ -10,6 +6,8 @@ from utils.amp_compat import (
     resolve_runtime_amp,
 )
 from utils.domain_shift_regularizer import DomainShiftRegularizer
+from utils.metrics import MAE_torch, MAPE_torch, RMSE_torch, WMAPE_torch
+from utils.ranger import Ranger
 
 
 class trainer:
@@ -40,8 +38,6 @@ class trainer:
 
         self.use_domain_shift_regularization = use_domain_shift_regularization
         self.domain_shift_regularizer = None
-
-        self.ds_log = []
         self.current_epoch = 0
         self.batch_count = 0
 
@@ -112,7 +108,6 @@ class trainer:
         )
 
     def _extract_plm_features(self, model, input):
-        """Extract features from the configured hook point ('to_plm' or 'plm')."""
         features = {}
 
         def hook_fn(module, module_input, module_output):
@@ -164,7 +159,6 @@ class trainer:
         )
 
     def set_epoch(self, epoch):
-        """Set current epoch for logging"""
         self.current_epoch = epoch
         self.batch_count = 0
 
@@ -209,16 +203,6 @@ class trainer:
                 )
                 total_loss, ds_value = self.domain_shift_regularizer(
                     plm_features_input, real_val, base_loss
-                )
-                self.ds_log.append(
-                    {
-                        "epoch": self.current_epoch,
-                        "batch": self.batch_count,
-                        "base_loss": base_loss.item(),
-                        "ds_value": ds_value,
-                        "total_loss": total_loss.item(),
-                        "timestamp": datetime.now().isoformat(),
-                    }
                 )
                 self.ds_value = ds_value
             else:
@@ -276,9 +260,3 @@ class trainer:
         rmse = RMSE_torch(predict, real, 0.0).item()
         wmape = WMAPE_torch(predict, real, 0.0).item()
         return loss.item(), mape, rmse, wmape
-
-    def save_ds_log(self, filepath):
-        """Save domain shift regularization log to file"""
-        if self.ds_log:
-            with open(filepath, "w") as f:
-                json.dump(self.ds_log, f, indent=2)
