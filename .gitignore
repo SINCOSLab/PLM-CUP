@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.pth
+*.pt
+*.csv
+logs/
+pretrain/
+.ipynb_checkpoints/
+.DS_Store

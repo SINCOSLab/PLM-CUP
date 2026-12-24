@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.models.gpt2.modeling_gpt2 import GPT2Model
 from layers.spatiotemporal_embedding import SpatioTemporalEmbedding
 from layers.plm_adapter import PLMAdapter
 from layers.semantic_decomposition import TrendModule, SeasonalModule
@@ -47,7 +46,10 @@ class PLM_CUP(nn.Module):
         is_transfer=False,
         source_nodes=None,
         pretrained_model_path=None,
-        pretrain_model="",
+        pretrain_model="gpt2",
+        attention_mode="legacy",
+        prune_unused_branches=False,
+        amp_mode="legacy",
     ):
         super().__init__()
 
@@ -67,6 +69,9 @@ class PLM_CUP(nn.Module):
         self.gpt_channel = 256
         self.is_transfer = is_transfer
         self.source_nodes = source_nodes
+        self.attention_mode = attention_mode
+        self.prune_unused_branches = bool(prune_unused_branches)
+        self.amp_mode = amp_mode
 
         if num_nodes is None:
             raise ValueError("num_nodes must be provided")
@@ -82,8 +87,11 @@ class PLM_CUP(nn.Module):
             time = 48
         elif num_nodes == 225:
             time = 24  # hk, nj and sh
+        else:
+            time = 24
 
         gpt_channel = self.gpt_channel
+        prune = self.prune_unused_branches
 
         self.Temb = SpatioTemporalEmbedding(time, gpt_channel, dropout=dropout)
 
@@ -91,10 +99,18 @@ class PLM_CUP(nn.Module):
         nn.init.xavier_uniform_(self.node_emb)
 
         self.start_conv = GDAConv(
-            self.input_dim * self.input_len, gpt_channel, type=True
+            self.input_dim * self.input_len,
+            gpt_channel,
+            type=True,
+            prune_unused_branches=prune,
         )
 
-        self.fusion_transform = GDAConv(gpt_channel * 3, gpt_channel, type=True)
+        self.fusion_transform = GDAConv(
+            gpt_channel * 3,
+            gpt_channel,
+            type=True,
+            prune_unused_branches=prune,
+        )
 
         self.trend_module = TrendModule(
             input_size=gpt_channel,
@@ -109,10 +125,16 @@ class PLM_CUP(nn.Module):
             small_value_threshold=small_value_threshold,
         )
 
-        self.trend_preproc = GDAConvExtended(gpt_channel, gpt_channel, type=True)
-        self.seasonal_preproc = GDAConvExtended(gpt_channel, gpt_channel, type=True)
+        self.trend_preproc = GDAConvExtended(
+            gpt_channel, gpt_channel, type=True, prune_unused_branches=prune
+        )
+        self.seasonal_preproc = GDAConvExtended(
+            gpt_channel, gpt_channel, type=True, prune_unused_branches=prune
+        )
 
-        self.feature_transform = GDAConv(gpt_channel * 2, gpt_channel, type=True)
+        self.feature_transform = GDAConv(
+            gpt_channel * 2, gpt_channel, type=True, prune_unused_branches=prune
+        )
 
         self.plm = PLMAdapter(
             device=self.device,
@@ -123,20 +145,33 @@ class PLM_CUP(nn.Module):
             use_lora=self.use_lora,
             lora_r=self.lora_r,
             lora_alpha=self.lora_alpha,
+            amp_mode=self.amp_mode,
         )
 
         plm_channel = self.plm.hidden_size
 
-        self.to_plm = FeatureProjectionLayer(gpt_channel, plm_channel, type=False)
+        self.to_plm = FeatureProjectionLayer(
+            gpt_channel, plm_channel, type=False, prune_unused_branches=prune
+        )
 
-        self.from_plm = FeatureProjectionLayer(plm_channel, gpt_channel, type=False)
+        self.from_plm = FeatureProjectionLayer(
+            plm_channel, gpt_channel, type=False, prune_unused_branches=prune
+        )
 
         self.temporal_attention = nn.ModuleDict(
             {
-                "query_proj": GDAConv(gpt_channel, gpt_channel, type=False),
-                "key_proj": GDAConv(gpt_channel, gpt_channel, type=True),
-                "value_proj": GDAConv(gpt_channel, gpt_channel, type=True),
-                "output_proj": GDAConv(gpt_channel, gpt_channel, type=False),
+                "query_proj": GDAConv(
+                    gpt_channel, gpt_channel, type=False, prune_unused_branches=prune
+                ),
+                "key_proj": GDAConv(
+                    gpt_channel, gpt_channel, type=True, prune_unused_branches=prune
+                ),
+                "value_proj": GDAConv(
+                    gpt_channel, gpt_channel, type=True, prune_unused_branches=prune
+                ),
+                "output_proj": GDAConv(
+                    gpt_channel, gpt_channel, type=False, prune_unused_branches=prune
+                ),
             }
         )
 
@@ -144,7 +179,7 @@ class PLM_CUP(nn.Module):
         nn.init.xavier_uniform_(self.step_embeddings)
 
         self.regression_layer = nn.Sequential(
-            GDAConv(gpt_channel, gpt_channel, type=True),
+            GDAConv(gpt_channel, gpt_channel, type=True, prune_unused_branches=prune),
             nn.Conv2d(gpt_channel, self.output_len, kernel_size=(1, 1)),
         )
 
@@ -154,6 +189,7 @@ class PLM_CUP(nn.Module):
                 target_nodes=source_nodes,
                 channel_size=gpt_channel,
                 dropout=dropout,
+                prune_unused_branches=prune,
             )
 
             self.backward_mapper = NodeTransformLayer(
@@ -161,17 +197,18 @@ class PLM_CUP(nn.Module):
                 target_nodes=num_nodes,
                 channel_size=gpt_channel,
                 dropout=dropout,
+                prune_unused_branches=prune,
             )
 
             if pretrained_model_path is not None:
                 self.load_pretrained_components(pretrained_model_path)
-            else:
-                pass  # No pretrained path provided
 
         self._check_and_set_dtype()
 
     def _check_and_set_dtype(self):
-        """Check PLM model dtype and convert entire model if needed."""
+        """Check PLM model dtype and convert entire model if needed (amp_mode='legacy' only)."""
+        if self.amp_mode != "legacy":
+            return
         plm_dtype = next(self.plm.parameters()).dtype
 
         if plm_dtype == torch.float16:
@@ -198,12 +235,22 @@ class PLM_CUP(nn.Module):
             component_A = torch.load(component_A_path, map_location=self.device)
 
             try:
-                # Directly load all Component A parameters - no need to check shapes
-                self.trend_module.load_state_dict(component_A["trend_module"])
-                self.seasonal_module.load_state_dict(component_A["seasonal_module"])
-                self.trend_preproc.load_state_dict(component_A["trend_preproc"])
-                self.seasonal_preproc.load_state_dict(component_A["seasonal_preproc"])
-                self.feature_transform.load_state_dict(component_A["feature_transform"])
+                strict_a = not self.prune_unused_branches
+                self.trend_module.load_state_dict(
+                    component_A["trend_module"], strict=strict_a
+                )
+                self.seasonal_module.load_state_dict(
+                    component_A["seasonal_module"], strict=strict_a
+                )
+                self.trend_preproc.load_state_dict(
+                    component_A["trend_preproc"], strict=strict_a
+                )
+                self.seasonal_preproc.load_state_dict(
+                    component_A["seasonal_preproc"], strict=strict_a
+                )
+                self.feature_transform.load_state_dict(
+                    component_A["feature_transform"], strict=strict_a
+                )
 
                 # Component A loaded successfully
             except Exception as e:
@@ -324,41 +371,89 @@ class PLM_CUP(nn.Module):
         features = features + data_st
 
         # Multi-step temporal attention
+        features_residual = features
         query = self.temporal_attention["query_proj"](features)
         key = self.temporal_attention["key_proj"](features)
         value = self.temporal_attention["value_proj"](features)
 
-        step_emb = self.step_embeddings.unsqueeze(0).unsqueeze(2).unsqueeze(3)
-        step_emb = step_emb.expand(batch_size, -1, num_nodes, 1, -1)
+        if self.attention_mode == "fixed":
+            num_heads = 4
+            head_dim = self.gpt_channel // num_heads
 
-        query = query.unsqueeze(1).expand(-1, self.output_len, -1, -1, -1)
-        query = query.permute(0, 1, 3, 4, 2) + step_emb
+            q = (
+                query.squeeze(-1)
+                .permute(0, 2, 1)
+                .unsqueeze(1)
+                .expand(-1, self.output_len, -1, -1)
+            )
+            q = q + self.step_embeddings.unsqueeze(0).unsqueeze(2)
+            k = (
+                key.squeeze(-1)
+                .permute(0, 2, 1)
+                .unsqueeze(1)
+                .expand(-1, self.output_len, -1, -1)
+            )
+            v = (
+                value.squeeze(-1)
+                .permute(0, 2, 1)
+                .unsqueeze(1)
+                .expand(-1, self.output_len, -1, -1)
+            )
 
-        key = (
-            key.unsqueeze(1)
-            .expand(-1, self.output_len, -1, -1, -1)
-            .permute(0, 1, 3, 4, 2)
-        )
+            q = q.reshape(
+                batch_size * self.output_len, num_nodes, num_heads, head_dim
+            ).transpose(1, 2)
+            k = k.reshape(
+                batch_size * self.output_len, num_nodes, num_heads, head_dim
+            ).transpose(1, 2)
+            v = v.reshape(
+                batch_size * self.output_len, num_nodes, num_heads, head_dim
+            ).transpose(1, 2)
 
-        value = (
-            value.unsqueeze(1)
-            .expand(-1, self.output_len, -1, -1, -1)
-            .permute(0, 1, 3, 4, 2)
-        )
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=self.dropout if self.training else 0.0
+            )
+            attn_out = (
+                attn_out.transpose(1, 2)
+                .contiguous()
+                .reshape(batch_size, self.output_len, num_nodes, self.gpt_channel)
+                .permute(0, 3, 2, 1)
+            )
 
-        attention_scores = torch.matmul(query, key.transpose(-2, -1)) / (
-            self.gpt_channel**0.5
-        )
-        attention_weights = F.softmax(attention_scores, dim=-1)
+            features = self.temporal_attention["output_proj"](attn_out)
+            features = features.mean(dim=-1, keepdim=True) + features_residual
+        else:
+            step_emb = self.step_embeddings.unsqueeze(0).unsqueeze(2).unsqueeze(3)
+            step_emb = step_emb.expand(batch_size, -1, num_nodes, 1, -1)
 
-        attended_features = torch.matmul(attention_weights, value)
-        attended_features = attended_features.permute(0, 4, 2, 3, 1)
+            query = query.unsqueeze(1).expand(-1, self.output_len, -1, -1, -1)
+            query = query.permute(0, 1, 3, 4, 2) + step_emb
 
-        features = attended_features.permute(0, 1, 2, 4, 3).contiguous()
-        features = features.view(batch_size, self.gpt_channel, num_nodes, -1)
+            key = (
+                key.unsqueeze(1)
+                .expand(-1, self.output_len, -1, -1, -1)
+                .permute(0, 1, 3, 4, 2)
+            )
 
-        features = self.temporal_attention["output_proj"](features)
-        features = features.mean(dim=-1, keepdim=True)
+            value = (
+                value.unsqueeze(1)
+                .expand(-1, self.output_len, -1, -1, -1)
+                .permute(0, 1, 3, 4, 2)
+            )
+
+            attention_scores = torch.matmul(query, key.transpose(-2, -1)) / (
+                self.gpt_channel**0.5
+            )
+            attention_weights = F.softmax(attention_scores, dim=-1)
+
+            attended_features = torch.matmul(attention_weights, value)
+            attended_features = attended_features.permute(0, 4, 2, 3, 1)
+
+            features = attended_features.permute(0, 1, 2, 4, 3).contiguous()
+            features = features.view(batch_size, self.gpt_channel, num_nodes, -1)
+
+            features = self.temporal_attention["output_proj"](features)
+            features = features.mean(dim=-1, keepdim=True)
 
         output = self.regression_layer(features)
 

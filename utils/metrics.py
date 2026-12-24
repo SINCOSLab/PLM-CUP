@@ -1,10 +1,12 @@
 import torch
 
 def MAE_torch(pred, true, mask_value=None):
-    if mask_value != None:
+    if mask_value is not None:
         mask = torch.gt(true, mask_value)
         pred = torch.masked_select(pred, mask)
         true = torch.masked_select(true, mask)
+    if true.numel() == 0:
+        return pred.sum() * 0.0
     return torch.mean(torch.abs(true - pred))
 
 
@@ -19,16 +21,18 @@ def MAPE_torch(pred, true, mask_value=None):
     true = true[zero_mask]
     
     if true.numel() == 0:
-        return torch.tensor(0.0).to(pred.device)
+        return pred.sum() * 0.0
     
     return torch.mean(torch.abs(torch.div((true - pred), true)))
 
 
 def RMSE_torch(pred, true, mask_value=None):
-    if mask_value != None:
+    if mask_value is not None:
         mask = torch.gt(true, mask_value)
         pred = torch.masked_select(pred, mask)
         true = torch.masked_select(true, mask)
+    if true.numel() == 0:
+        return pred.sum() * 0.0
     return torch.sqrt(torch.mean((pred - true) ** 2))
 
 
@@ -40,7 +44,7 @@ def WMAPE_torch(pred, true, mask_value=None):
     
     sum_true = torch.sum(torch.abs(true))
     if sum_true == 0:
-        return torch.tensor(0.0).to(pred.device)
+        return pred.sum() * 0.0
     
     return torch.sum(torch.abs(pred - true)) / sum_true
 

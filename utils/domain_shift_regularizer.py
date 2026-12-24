@@ -122,7 +122,7 @@ class DomainShiftRegularizer(nn.Module):
         """Compute MMD for 1D data"""
         joint = torch.cat([x, y], dim=-1)
 
-        perm = torch.randperm(x.shape[0])
+        perm = torch.randperm(x.shape[0], device=x.device)
         independent = torch.cat([x, y[perm]], dim=-1)
 
         return self._mmd_rbf(joint, independent)
@@ -142,8 +142,8 @@ class DomainShiftRegularizer(nn.Module):
         for step in range(steps):
             y_step = batch_y[:, step, :]
 
-            plm_flat = plm_features.view(-1, self.plm_channel)
-            y_flat = y_step.view(-1, 1)
+            plm_flat = plm_features.reshape(-1, self.plm_channel)
+            y_flat = y_step.reshape(-1, 1)
 
             plm_proj = self.plm_projector(plm_flat)
             y_proj = self.y_projector(y_flat)
@@ -169,8 +169,8 @@ class DomainShiftRegularizer(nn.Module):
         for step in range(steps):
             y_step = batch_y[:, step, :]
 
-            plm_flat = plm_features.view(-1, self.plm_channel)
-            y_flat = y_step.view(-1, 1)
+            plm_flat = plm_features.reshape(-1, self.plm_channel)
+            y_flat = y_step.reshape(-1, 1)
 
             K_plm = self._compute_kernel_matrix(plm_flat)
             K_y = self._compute_kernel_matrix(y_flat)
@@ -218,13 +218,15 @@ class DomainShiftRegularizer(nn.Module):
             y_norm = torch.norm(y_flat)
 
             if plm_norm == 0 or y_norm == 0:
-                cosine_sim = 0.0
+                cosine_sim = torch.zeros(
+                    (), device=plm_projected.device, dtype=plm_projected.dtype
+                )
             else:
                 dot_product = (plm_projected * y_flat).sum()
-                cosine_sim = dot_product / (plm_norm * y_norm)
+                cosine_sim = dot_product / (plm_norm * y_norm + 1e-8)
 
             # Accumulate distance
-            total_distance += 1.0 - cosine_sim
+            total_distance = total_distance + (1.0 - cosine_sim)
 
         return total_distance / steps
 
@@ -252,13 +254,15 @@ class DomainShiftRegularizer(nn.Module):
             y_norm = torch.norm(y_flat)
 
             if plm_norm == 0 or y_norm == 0:
-                cosine_sim = 0.0
+                cosine_sim = torch.zeros(
+                    (), device=plm_reduced.device, dtype=plm_reduced.dtype
+                )
             else:
                 dot_product = (plm_reduced * y_flat).sum()
-                cosine_sim = dot_product / (plm_norm * y_norm)
+                cosine_sim = dot_product / (plm_norm * y_norm + 1e-8)
 
             # Accumulate distance
-            total_distance += 1.0 - cosine_sim
+            total_distance = total_distance + (1.0 - cosine_sim)
 
         return total_distance / steps
 
@@ -266,7 +270,11 @@ class DomainShiftRegularizer(nn.Module):
         """Compute RBF kernel matrix"""
         if gamma is None:
             distances = torch.cdist(x, x)
-            gamma = 1.0 / torch.median(distances[distances > 0])
+            pos_mask = distances > 0
+            if pos_mask.any():
+                gamma = 1.0 / (torch.median(distances[pos_mask]) + 1e-8)
+            else:
+                gamma = 1.0
 
         distances_sq = torch.cdist(x, x) ** 2
         return torch.exp(-gamma * distances_sq)
@@ -294,6 +302,9 @@ class DomainShiftRegularizer(nn.Module):
         Compute total loss.
         All methods handle both single-step and multi-step predictions uniformly.
         """
+        plm_features = plm_features.float()
+        batch_y = batch_y.float()
+
         if self.method == "sliced_mmd":
             reg_value = self.compute_sliced_mmd(plm_features, batch_y)
         elif self.method == "learned_projection":
@@ -309,7 +320,10 @@ class DomainShiftRegularizer(nn.Module):
 
         total_loss = base_loss + self.phi * reg_value
 
-        return total_loss, reg_value.item()
+        reg_scalar = (
+            reg_value.item() if isinstance(reg_value, torch.Tensor) else float(reg_value)
+        )
+        return total_loss, reg_scalar
 
 
 class MultiScaleMMD(nn.Module):
@@ -351,10 +365,10 @@ class MultiScaleMMD(nn.Module):
                     proj = F.normalize(proj, p=2, dim=0)
 
                     plm_reduced = plm_features @ proj
-                    y_expanded = y_step.unsqueeze(-1).expand(-1, scale)
+                    y_expanded = y_step.unsqueeze(-1).expand(-1, -1, scale)
 
-                plm_flat = plm_reduced.view(-1, scale)
-                y_flat = y_expanded.view(-1, scale)
+                plm_flat = plm_reduced.reshape(-1, scale)
+                y_flat = y_expanded.reshape(-1, scale)
 
                 mmd = self._compute_mmd(plm_flat, y_flat)
                 step_mmd += mmd

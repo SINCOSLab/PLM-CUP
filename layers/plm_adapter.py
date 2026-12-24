@@ -17,24 +17,33 @@ except ImportError:
 
 
 class LoRALinear(nn.Module):
-    def __init__(self, in_features, out_features, r=8, lora_alpha=32):
+    def __init__(
+        self,
+        in_features,
+        out_features,
+        r=8,
+        lora_alpha=32,
+        bias=False,
+        check_nan=False,
+    ):
         super().__init__()
         self.r = r
         self.lora_alpha = lora_alpha
         self.scaling = lora_alpha / r
+        self.check_nan = check_nan
 
-        self.linear = nn.Linear(in_features, out_features, bias=False)
+        self.linear = nn.Linear(in_features, out_features, bias=bias)
         self.linear.weight.requires_grad = False
+        if self.linear.bias is not None:
+            self.linear.bias.requires_grad = False
 
         self.lora_A = nn.Linear(in_features, r, bias=False)
         self.lora_B = nn.Linear(r, out_features, bias=False)
 
-        # Improved initialization for better numerical stability with FP16
         nn.init.normal_(self.lora_A.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.lora_B.weight)
 
     def forward(self, x):
-        # Ensure input dtype matches linear layer dtype
         if x.dtype != self.linear.weight.dtype:
             x = x.to(self.linear.weight.dtype)
 
@@ -42,10 +51,8 @@ class LoRALinear(nn.Module):
         lora_output = self.lora_A(x)
         lora_output = self.lora_B(lora_output)
 
-        # Add numerical stability check
         output = result + lora_output * self.scaling
-        if torch.isnan(output).any() or torch.isinf(output).any():
-            # Fallback to base model output if LoRA causes instability
+        if self.check_nan and (torch.isnan(output).any() or torch.isinf(output).any()):
             return result
         return output
 
@@ -70,8 +77,14 @@ class LoRAConv1D(nn.Module):
         self.original_conv1d.bias.requires_grad = False
 
         # LoRA layers: input_dim -> r -> output_dim
-        self.lora_A = nn.Linear(self.nx, r, bias=False)
-        self.lora_B = nn.Linear(r, self.nf, bias=False)
+        target_device = original_conv1d.weight.device
+        target_dtype = original_conv1d.weight.dtype
+        self.lora_A = nn.Linear(self.nx, r, bias=False).to(
+            device=target_device, dtype=target_dtype
+        )
+        self.lora_B = nn.Linear(r, self.nf, bias=False).to(
+            device=target_device, dtype=target_dtype
+        )
 
         # Initialize LoRA weights with smaller std for FP16 stability
         nn.init.normal_(self.lora_A.weight, mean=0.0, std=0.01)
@@ -99,6 +112,7 @@ class PLMAdapter(nn.Module):
         use_lora=False,
         lora_r=8,
         lora_alpha=32,
+        amp_mode="legacy",
     ):
         super(PLMAdapter, self).__init__()
 
@@ -109,6 +123,7 @@ class PLMAdapter(nn.Module):
         self.use_lora = str(use_lora).lower() == "true"
         self.lora_r = lora_r
         self.lora_alpha = lora_alpha
+        self.amp_mode = amp_mode
 
         if gpt_path is None:
             raise ValueError(f"gpt_path is required for model {pretrain_model}")
@@ -120,9 +135,12 @@ class PLMAdapter(nn.Module):
 
         self._limit_layers()
 
-        if self.pretrain_model == "qwen3-0.6b":
+        if self.amp_mode == "legacy" and self.pretrain_model == "qwen3-0.6b":
             if next(self.model.parameters()).dtype != torch.float16:
                 self.model = self.model.half()
+        elif self.amp_mode != "legacy":
+            if next(self.model.parameters()).dtype != torch.float32:
+                self.model = self.model.float()
 
         if self.use_lora:
             self._apply_lora()
@@ -130,62 +148,51 @@ class PLMAdapter(nn.Module):
             self._apply_traditional_finetuning()
 
     def _load_model(self, model_path):
-        start_time = time.time()
+        requested_dtype = None if self.amp_mode == "legacy" else torch.float32
 
-        # Use the simple caching system
         if get_cached_model:
-            try:
-                self.model, from_cache = get_cached_model(
-                    self.pretrain_model, model_path, None
-                )
+            self.model, _ = get_cached_model(
+                self.pretrain_model, model_path, None, torch_dtype=requested_dtype
+            )
+            target_device = torch.device(self.device)
+            if (
+                target_device.type != "cpu"
+                and hasattr(self.model, "device")
+                and self.model.device != target_device
+            ):
+                self.model = self.model.to(target_device)
+            return
 
-                if (
-                    self.device != "cpu"
-                    and hasattr(self.model, "device")
-                    and self.model.device != self.device
-                ):
-                    self.model = self.model.to(self.device)
-
-                load_time = time.time() - start_time
-                return
-
-            except Exception as e:
-                raise e
-
-        # Common args for optimization
         common_args = {
-            "output_attentions": True,
-            "output_hidden_states": True,
+            "output_attentions": False,
+            "output_hidden_states": False,
             "low_cpu_mem_usage": True,
         }
 
-        # Check if local model
         is_local_model = os.path.isdir(model_path) and os.path.exists(
             os.path.join(model_path, "config.json")
         )
-
         if is_local_model:
             common_args["local_files_only"] = True
 
-        try:
-            if self.pretrain_model == "gpt2":
-                self.model = GPT2Model.from_pretrained(model_path, **common_args)
-            elif self.pretrain_model == "qwen3-0.6b":
-                common_args.update(
-                    {
-                        "trust_remote_code": True,
-                        "torch_dtype": torch.float16,
-                        "attn_implementation": "eager",
-                    }
-                )
-                self.model = AutoModel.from_pretrained(model_path, **common_args)
-            else:
-                raise ValueError(f"Unsupported model type: {self.pretrain_model}")
-
-            load_time = time.time() - start_time
-
-        except Exception as e:
-            raise
+        if self.pretrain_model == "gpt2":
+            if requested_dtype is not None:
+                common_args["torch_dtype"] = requested_dtype
+            self.model = GPT2Model.from_pretrained(model_path, **common_args)
+        elif self.pretrain_model == "qwen3-0.6b":
+            effective_dtype = (
+                torch.float16 if requested_dtype is None else requested_dtype
+            )
+            common_args.update(
+                {
+                    "trust_remote_code": True,
+                    "torch_dtype": effective_dtype,
+                    "attn_implementation": "eager",
+                }
+            )
+            self.model = AutoModel.from_pretrained(model_path, **common_args)
+        else:
+            raise ValueError(f"Unsupported model type: {self.pretrain_model}")
 
     def _limit_layers(self):
         # If gpt_layers == -1, use all layers
@@ -238,25 +245,23 @@ class PLMAdapter(nn.Module):
                         if isinstance(old_proj, LoRALinear):
                             continue
 
+                        has_bias = old_proj.bias is not None
                         lora_proj = LoRALinear(
                             old_proj.in_features,
                             old_proj.out_features,
                             r=self.lora_r,
                             lora_alpha=self.lora_alpha,
+                            bias=has_bias,
+                            check_nan=(self.amp_mode == "legacy"),
                         )
-                        lora_proj.linear.weight.data = old_proj.weight.data
-
-                        # Ensure LoRA weights match the original model's dtype
+                        target_device = old_proj.weight.device
                         target_dtype = old_proj.weight.dtype
-                        lora_proj.lora_A.weight.data = lora_proj.lora_A.weight.data.to(
-                            target_dtype
+                        lora_proj = lora_proj.to(
+                            device=target_device, dtype=target_dtype
                         )
-                        lora_proj.lora_B.weight.data = lora_proj.lora_B.weight.data.to(
-                            target_dtype
-                        )
-
-                        # Also ensure the linear layer itself has the correct dtype
-                        lora_proj.linear = lora_proj.linear.to(target_dtype)
+                        lora_proj.linear.weight.data.copy_(old_proj.weight.data)
+                        if has_bias:
+                            lora_proj.linear.bias.data.copy_(old_proj.bias.data)
 
                         setattr(attn, proj_name, lora_proj)
 
@@ -337,8 +342,8 @@ class PLMAdapter(nn.Module):
         outputs = self.model(
             inputs_embeds=x,
             attention_mask=attention_mask,
-            output_attentions=True,
-            output_hidden_states=True,
+            output_attentions=False,
+            output_hidden_states=False,
         )
 
         return outputs.last_hidden_state

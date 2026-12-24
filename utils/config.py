@@ -85,7 +85,104 @@ def get_args():
         "--pretrained_model_path",
         type=str,
         default=None,
-        help="path to pretrained model (without extension)",
+        help="path to pretrained component prefix (without _A.pth / _B.pth suffix)",
+    )
+    parser.add_argument(
+        "--num_workers",
+        type=int,
+        default=-1,
+        help="DataLoader num_workers (-1 for safe auto-detect)",
+    )
+    parser.add_argument(
+        "--fix_mode",
+        type=str,
+        default="engineering",
+        choices=["engineering", "full"],
+        help=(
+            "'engineering' enables stability fixes while keeping paper-aligned legacy switches; "
+            "'full' also enables multi-head attention, branch pruning, standard warmup, BF16/AMP, and post-PLM alignment."
+        ),
+    )
+    parser.add_argument(
+        "--attention_mode",
+        type=str,
+        default="auto",
+        choices=["auto", "legacy", "fixed"],
+        help="temporal_attention mode ('legacy' or 'fixed' multi-head cross-node attention)",
+    )
+    parser.add_argument(
+        "--prune_unused_branches",
+        type=str,
+        default="auto",
+        choices=["auto", "false", "true"],
+        help="whether to prune unused branch parameters in GDAConv/FeatureProjectionLayer",
+    )
+    parser.add_argument(
+        "--lr_schedule_mode",
+        type=str,
+        default="auto",
+        choices=["auto", "legacy", "standard_warmup"],
+        help="LR schedule mode ('legacy' or 'standard_warmup')",
+    )
+    parser.add_argument(
+        "--warmup_epochs",
+        type=int,
+        default=5,
+        help="linear warmup epochs when lr_schedule_mode=standard_warmup",
+    )
+    parser.add_argument(
+        "--amp_mode",
+        type=str,
+        default="auto",
+        choices=["auto", "legacy", "bf16", "fp16_amp", "fp32"],
+        help="precision mode ('legacy', 'bf16', 'fp16_amp', 'fp32')",
+    )
+    parser.add_argument(
+        "--plm_hook_point",
+        type=str,
+        default="auto",
+        choices=["auto", "to_plm", "plm"],
+        help="domain-shift regularizer hook point ('to_plm' or 'plm')",
+    )
+    parser.add_argument(
+        "--reg_method",
+        type=str,
+        default="simple_cosine",
+        choices=[
+            "simple_cosine",
+            "sliced_mmd",
+            "learned_projection",
+            "kernel_alignment",
+            "cosine_similarity",
+            "none",
+        ],
+        help="domain-shift regularization method ('none' disables regularizer)",
+    )
+    parser.add_argument(
+        "--reg_phi",
+        type=float,
+        default=0.01,
+        help="domain-shift regularization weight phi",
     )
     args = parser.parse_args()
+    return resolve_fix_flags(args)
+
+
+def resolve_fix_flags(args):
+    """Resolve 'auto' switches according to --fix_mode."""
+    is_full = getattr(args, "fix_mode", "engineering") == "full"
+
+    if args.attention_mode == "auto":
+        args.attention_mode = "fixed" if is_full else "legacy"
+    if args.prune_unused_branches == "auto":
+        args.prune_unused_branches = is_full
+    else:
+        args.prune_unused_branches = str(args.prune_unused_branches).lower() == "true"
+    if args.lr_schedule_mode == "auto":
+        args.lr_schedule_mode = "standard_warmup" if is_full else "legacy"
+    if args.amp_mode == "auto":
+        args.amp_mode = "bf16" if is_full else "legacy"
+    if args.plm_hook_point == "auto":
+        args.plm_hook_point = "plm" if is_full else "to_plm"
+
     return args

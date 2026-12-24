@@ -11,45 +11,55 @@ class GDAConv(nn.Module):
     that enhances spatial modeling by capturing both linear and complex patterns.
     """
 
-    def __init__(self, in_channels, out_channels, dropout=0.1, type=True):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        dropout=0.1,
+        type=True,
+        prune_unused_branches=False,
+    ):
         super(GDAConv, self).__init__()
         self.type = type
+        self.prune_unused_branches = prune_unused_branches
 
-        self.only_relu = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels, kernel_size=(1, 1)),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
+        if (not prune_unused_branches) or (not type):
+            self.only_relu = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=(1, 1)),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            )
 
-        self.branches = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                ),
-                nn.Sequential(
-                    nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                ),
-            ]
-        )
+        if (not prune_unused_branches) or type:
+            self.branches = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                    ),
+                    nn.Sequential(
+                        nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                    ),
+                ]
+            )
 
-        self.branch_weights = nn.Sequential(
-            nn.Conv2d(in_channels, 2, kernel_size=(1, 1)), nn.Softmax(dim=1)
-        )
+            self.branch_weights = nn.Sequential(
+                nn.Conv2d(in_channels, 2, kernel_size=(1, 1)), nn.Softmax(dim=1)
+            )
 
     def forward(self, x):
         """
@@ -72,73 +82,83 @@ class GDAConv(nn.Module):
 
 
 class GDAConvExtended(nn.Module):
-    def __init__(self, in_channels, out_channels, dropout=0.1, type=True):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        dropout=0.1,
+        type=True,
+        prune_unused_branches=False,
+    ):
         super(GDAConvExtended, self).__init__()
         self.type = type
+        self.prune_unused_branches = prune_unused_branches
 
-        self.only_relu = nn.Sequential(
-            nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
-            nn.BatchNorm2d(out_channels * 2),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
-            nn.BatchNorm2d(out_channels * 4),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
-            nn.BatchNorm2d(out_channels * 2),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
-            nn.BatchNorm2d(out_channels),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
+        if (not prune_unused_branches) or (not type):
+            self.only_relu = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
+                nn.BatchNorm2d(out_channels * 2),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
+                nn.BatchNorm2d(out_channels * 4),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
+                nn.BatchNorm2d(out_channels * 2),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
+                nn.BatchNorm2d(out_channels),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            )
 
-        self.branches = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 4),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                ),
-                nn.Sequential(
-                    nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 4),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels * 2),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                    nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
-                    nn.BatchNorm2d(out_channels),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                ),
-            ]
-        )
+        if (not prune_unused_branches) or type:
+            self.branches = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 4),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                    ),
+                    nn.Sequential(
+                        nn.Conv2d(in_channels, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels * 4, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 4),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 4, out_channels * 2, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels * 2),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                        nn.Conv2d(out_channels * 2, out_channels, kernel_size=(1, 1)),
+                        nn.BatchNorm2d(out_channels),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                    ),
+                ]
+            )
 
-        self.branch_weights = nn.Sequential(
-            nn.Conv2d(in_channels, 2, kernel_size=(1, 1)), nn.Softmax(dim=1)
-        )
+            self.branch_weights = nn.Sequential(
+                nn.Conv2d(in_channels, 2, kernel_size=(1, 1)), nn.Softmax(dim=1)
+            )
 
     def forward(self, x):
         if not self.type:
@@ -159,37 +179,47 @@ class FeatureProjectionLayer(nn.Module):
     Used for projecting features between different dimensional spaces.
     """
 
-    def __init__(self, in_channels, out_channels, dropout=0.1, type=True):
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        dropout=0.1,
+        type=True,
+        prune_unused_branches=False,
+    ):
         super(FeatureProjectionLayer, self).__init__()
         self.type = type
+        self.prune_unused_branches = prune_unused_branches
 
-        self.only_relu = nn.Sequential(
-            nn.Linear(in_channels, out_channels),
-            nn.LayerNorm(out_channels),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
+        if (not prune_unused_branches) or (not type):
+            self.only_relu = nn.Sequential(
+                nn.Linear(in_channels, out_channels),
+                nn.LayerNorm(out_channels),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+            )
 
-        self.branches = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(in_channels, out_channels),
-                    nn.LayerNorm(out_channels),
-                    nn.ReLU(),
-                    nn.Dropout(dropout),
-                ),
-                nn.Sequential(
-                    nn.Linear(in_channels, out_channels),
-                    nn.LayerNorm(out_channels),
-                    nn.GELU(),
-                    nn.Dropout(dropout),
-                ),
-            ]
-        )
+        if (not prune_unused_branches) or type:
+            self.branches = nn.ModuleList(
+                [
+                    nn.Sequential(
+                        nn.Linear(in_channels, out_channels),
+                        nn.LayerNorm(out_channels),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                    ),
+                    nn.Sequential(
+                        nn.Linear(in_channels, out_channels),
+                        nn.LayerNorm(out_channels),
+                        nn.GELU(),
+                        nn.Dropout(dropout),
+                    ),
+                ]
+            )
 
-        self.branch_weights = nn.Sequential(
-            nn.Linear(in_channels, 2), nn.Softmax(dim=-1)
-        )
+            self.branch_weights = nn.Sequential(
+                nn.Linear(in_channels, 2), nn.Softmax(dim=-1)
+            )
 
     def forward(self, x):
         if not self.type:
@@ -211,7 +241,14 @@ class NodeTransformLayer(nn.Module):
     Essential for cross-city transfer where cities have different spatial resolutions.
     """
 
-    def __init__(self, source_nodes, target_nodes, channel_size, dropout=0.1):
+    def __init__(
+        self,
+        source_nodes,
+        target_nodes,
+        channel_size,
+        dropout=0.1,
+        prune_unused_branches=False,
+    ):
         super(NodeTransformLayer, self).__init__()
         self.source_nodes = source_nodes
         self.target_nodes = target_nodes
@@ -222,11 +259,16 @@ class NodeTransformLayer(nn.Module):
         )
         nn.init.xavier_uniform_(self.node_mapping)
 
-        self.norm = nn.LayerNorm([channel_size, target_nodes])
+        if not prune_unused_branches:
+            self.norm = nn.LayerNorm([channel_size, target_nodes])
         self.dropout = nn.Dropout(dropout)
 
         self.activation_transform = FeatureProjectionLayer(
-            channel_size, channel_size, dropout=dropout, type=True
+            channel_size,
+            channel_size,
+            dropout=dropout,
+            type=True,
+            prune_unused_branches=prune_unused_branches,
         )
 
     def forward(self, x):

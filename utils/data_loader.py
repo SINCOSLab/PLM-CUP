@@ -20,7 +20,7 @@ class TimeSeriesDataset(Dataset):
 class StandardScaler:
     def __init__(self, mean, std, median=None):
         self.mean = mean
-        self.std = std
+        self.std = std if float(std) != 0.0 else np.float32(1.0)
         self._median = median
 
     def get_median(self):
@@ -35,16 +35,28 @@ class StandardScaler:
         return (data * self.std) + self.mean
 
 
+def _resolve_num_workers(num_workers):
+    if num_workers is not None and num_workers >= 0:
+        return int(num_workers)
+    if not torch.cuda.is_available():
+        return 0
+    cpu_cnt = os.cpu_count() or 2
+    return min(4, max(0, cpu_cnt // 2))
+
+
 def load_dataset(
     dataset_dir,
     batch_size,
     valid_batch_size=None,
     test_batch_size=None,
     train_ratio=100,
+    seed=42,
+    num_workers=-1,
+    pin_memory=None,
 ):
     data = {}
     g = torch.Generator()
-    g.manual_seed(42)
+    g.manual_seed(int(seed))
     for category in ["train", "val", "test"]:
         cat_data = np.load(os.path.join(dataset_dir, category + ".npz"), mmap_mode="r")
         data["x_" + category] = cat_data["x"].astype(np.float32)
@@ -58,9 +70,8 @@ def load_dataset(
         total_samples = len(data["x_train"])
         num_samples = int(total_samples * train_ratio / 100)
 
-        # Use consistent random sampling
-        np.random.seed(42)
-        indices = np.random.permutation(total_samples)[:num_samples]
+        rng = np.random.default_rng(int(seed))
+        indices = rng.permutation(total_samples)[:num_samples]
         indices = np.sort(indices)  # Sort to maintain temporal order
 
         data["x_train"] = data["x_train"][indices]
@@ -101,12 +112,16 @@ def load_dataset(
         },
     }
 
+    resolved_workers = _resolve_num_workers(num_workers)
+    resolved_pin = torch.cuda.is_available() if pin_memory is None else bool(pin_memory)
     common_config = {
-        "num_workers": 12,
-        "pin_memory": True,
-        "persistent_workers": True,
-        "prefetch_factor": 4,
+        "num_workers": resolved_workers,
+        "pin_memory": resolved_pin,
     }
+    if resolved_workers > 0:
+        common_config["persistent_workers"] = True
+        common_config["prefetch_factor"] = 2
+
     for key, config in dataloader_configs.items():
         data[f"{key}_loader"] = TorchDataLoader(**config, **common_config)
     data["scaler"] = scaler

@@ -4,18 +4,34 @@ import pandas as pd
 import time
 import os
 from tqdm import tqdm
-from colorama import init, Fore, Style
+try:
+    from colorama import init, Fore, Style
+except ImportError:
+    def init(*args, **kwargs):
+        pass
+
+    class _NoColor:
+        RED = GREEN = YELLOW = BLUE = CYAN = MAGENTA = RESET_ALL = ""
+
+    Fore = Style = _NoColor()
 from utils.metrics import metric, MAE_torch, MAPE_torch, RMSE_torch, WMAPE_torch
 from utils.data_loader import load_dataset
 from utils.seed import seed_it
 from utils.trainer import trainer
 from utils.config import get_args
+from utils.amp_compat import make_autocast, resolve_runtime_amp
 import importlib
+import inspect
 import shutil
 import hashlib
 import base64
 
 PEMS_NODES = [358, 883, 170, 307]
+
+
+def _clone_state_dict(model):
+    """Deep-copy model weights onto CPU so later optimizer steps never overwrite them."""
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 
 def extract_source_domain(pretrained_model_path):
@@ -29,7 +45,7 @@ def extract_source_domain(pretrained_model_path):
             continue
         if any(
             dataset in part.upper()
-            for dataset in ["PEMS", "CHBike", "NYCTaxi", "HK", "NJ", "SH"]
+            for dataset in ["PEMS", "CHBIKE", "NYCTAXI", "HK", "NJ", "SH"]
         ):
             return part
 
@@ -79,12 +95,15 @@ def main(retry_count=0):
         args.batch_size,
         args.batch_size,
         args.train_ratio,
+        seed=args.seed,
+        num_workers=args.num_workers,
     )
     scaler = dataloader["scaler"]
 
-    if os.path.isdir(args.data):
-        data_name = os.path.basename(os.path.normpath(args.data))
-        parent_dir = os.path.basename(os.path.dirname(args.data))
+    norm_data_path = os.path.normpath(args.data) if args.data else ""
+    data_name = os.path.basename(norm_data_path) or "unknown_data"
+    if os.path.isdir(norm_data_path):
+        parent_dir = os.path.basename(os.path.dirname(norm_data_path))
 
         data_mapping = {
             ("CHBike", "pick"): ("CHBike_pick", 250),
@@ -215,6 +234,15 @@ def main(retry_count=0):
                 }
             )
 
+        sig_params = inspect.signature(model_class.__init__).parameters
+        for k, v in {
+            "attention_mode": args.attention_mode,
+            "prune_unused_branches": args.prune_unused_branches,
+            "amp_mode": args.amp_mode,
+        }.items():
+            if k in sig_params:
+                model_kwargs[k] = v
+
         model = model_class(**model_kwargs)
     except ImportError:
         raise ImportError(
@@ -292,19 +320,21 @@ def main(retry_count=0):
         f.write(f"Original Prefix: {original_prefix}\n")
         f.write("=" * 50 + "\n")
 
-    loss = 9999999
+    loss = float("inf")
+    bestid = None
     epochs_since_best_mae = 0
     his_loss = []
     val_time = []
     train_time = []
     result = []
-    best_model_state = None  # Store best model state in memory
+    best_model_state = None  # Deep-copied best model state on CPU
 
     # Create trainer
-
-    # Calculate actual learning rates
     actual_lr = args.learning_rate * (0.5**retry_count)
     actual_min_lr = args.min_learning_rate * (0.5**retry_count)
+    steps_per_epoch = max(1, len(dataloader["train_loader"]))
+    warmup_total_steps = max(1, args.warmup_epochs * steps_per_epoch)
+    use_reg = args.reg_method != "none"
 
     engine = trainer(
         scaler,
@@ -316,22 +346,30 @@ def main(retry_count=0):
         model,
         device,
         is_pems=args.num_nodes in PEMS_NODES,
-        use_domain_shift_regularization=True,
+        use_domain_shift_regularization=use_reg,
         domain_shift_config={
-            "method": "simple_cosine",
-            "phi": 0.01,
+            "method": args.reg_method if use_reg else "simple_cosine",
+            "phi": args.reg_phi,
             "detach_features": False,
         },
+        lr_schedule_mode=args.lr_schedule_mode,
+        warmup_total_steps=warmup_total_steps,
+        amp_mode=args.amp_mode,
+        plm_hook_point=args.plm_hook_point,
     )
 
     if args.load_model is not None and os.path.exists(args.load_model):
         try:
-            engine.model.load_state_dict(torch.load(args.load_model))
+            engine.model.load_state_dict(
+                torch.load(args.load_model, map_location=device)
+            )
         except Exception as e:
-            pass
+            print(
+                f"{Fore.YELLOW}Warning: Failed to load checkpoint {args.load_model}: {e}{Style.RESET_ALL}"
+            )
 
     # Start training
-
+    nan_stopped_late = False
     for i in range(1, args.epochs + 1):
         engine.set_epoch(i)
         train_loss = []
@@ -353,10 +391,11 @@ def main(retry_count=0):
             trainy = batch_y.to(device)
             trainy = trainy.transpose(1, 3)
             metrics = engine.train(trainx, trainy[:, 0, :, :])
-            if any(np.isnan(m) for m in metrics):
-                print(f"{Fore.RED}NaN detected in metrics: {metrics}{Style.RESET_ALL}")
-                if args.epochs // 2 < i:
-                    return True
+            if any(np.isnan(m) or np.isinf(m) for m in metrics):
+                print(f"{Fore.RED}NaN/Inf detected in metrics: {metrics}{Style.RESET_ALL}")
+                if args.epochs // 2 < i and best_model_state is not None:
+                    nan_stopped_late = True
+                    break
                 return False
             train_loss.append(metrics[0])
             train_mape.append(metrics[1])
@@ -379,6 +418,8 @@ def main(retry_count=0):
                     "DS": f"{ds_value:.4f}",
                 }
             )
+        if nan_stopped_late:
+            break
         t2 = time.time()
         train_time.append(t2 - t1)
 
@@ -418,7 +459,8 @@ def main(retry_count=0):
 
         val_time.append(s2 - s1)
 
-        engine.scheduler.step(np.mean(valid_loss))
+        if not engine.is_in_warmup():
+            engine.scheduler.step(np.mean(valid_loss))
 
         current_lr = engine.optimizer.param_groups[0]["lr"]
 
@@ -452,7 +494,7 @@ def main(retry_count=0):
 
         if mvalid_loss < loss:
             loss = mvalid_loss
-            best_model_state = engine.model.state_dict().copy()
+            best_model_state = _clone_state_dict(engine.model)
             bestid = i
             epochs_since_best_mae = 0
         else:
@@ -464,6 +506,10 @@ def main(retry_count=0):
         if epochs_since_best_mae >= args.es_patience and i >= 80:
             break
 
+    if bestid is None:
+        print(f"{Fore.RED}No valid best epoch recorded.{Style.RESET_ALL}")
+        return False
+
     # Training completed
     print(
         f"Training completed. Best epoch: {bestid}, Valid loss: {round(his_loss[bestid - 1], 4)}"
@@ -472,16 +518,30 @@ def main(retry_count=0):
     # Test on best model
     if best_model_state is not None:
         engine.model.load_state_dict(best_model_state)
+        engine.model.to(device)
+
+    engine.model.eval()
+    current_dtype = next(engine.model.parameters()).dtype
+    amp_policy = resolve_runtime_amp(
+        args.amp_mode, device, current_dtype == torch.float16
+    )
 
     outputs = []
     realy = dataloader["y_test"].to(device)
-    realy = realy.transpose(1, 3)[:, 0, :, :]
+    realy = realy.transpose(1, 3)[:, 0, :, :].float()
 
     for x, y in dataloader["test_loader"]:
         testx = x.to(device)
         testx = testx.transpose(1, 3)
         with torch.no_grad():
-            preds = engine.model(testx).transpose(1, 3)
+            with make_autocast(
+                device,
+                dtype=amp_policy["autocast_dtype"],
+                enabled=amp_policy["autocast_enabled"],
+            ):
+                preds = engine.model(testx).transpose(1, 3)
+        if preds.dtype != torch.float32:
+            preds = preds.float()
         outputs.append(preds.squeeze(1))
 
     yhat = torch.cat(outputs, dim=0)
